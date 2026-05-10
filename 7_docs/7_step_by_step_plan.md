@@ -53,3 +53,9 @@ Run at least these scenarios for each CNI:
 3. Create archive: `7_partA_cni_performance.zip`.
 4. Push same project folder contents to GitHub repository.
 5. Single designated member submits ZIP.
+
+## Phase 8: Part B Multi-Node Transition
+1. Shift from single-node KinD to distributed microservices.
+2. Implement Python-based orchestration (`7_run.py`).
+3. Setup SSH-based worker deployment (using `pexpect` for password/key handling).
+4. Run cross-system benchmarks and aggregate results in `7_data/7_results_partB.csv`.

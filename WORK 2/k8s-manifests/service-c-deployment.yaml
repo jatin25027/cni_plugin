@@ -1,0 +1,59 @@
+# =============================================================================
+# Service C — Mock Database Deployment
+# Placement: Worker-2 (node-role=worker-2)
+# Called by: Service B
+# B→C communication is INTRA-NODE (both on Worker-2)
+# A→B communication is INTER-NODE (Worker-1 → Worker-2)
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: service-c
+  namespace: cni-benchmark
+  labels:
+    app: service-c
+    tier: database
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: service-c
+  template:
+    metadata:
+      labels:
+        app: service-c
+        tier: database
+    spec:
+      # ---- PLACEMENT: Service C → Worker-2 ----
+      nodeSelector:
+        node-role: worker-2
+      containers:
+      - name: service-c
+        image: DOCKERHUB_USER/service-c:latest
+        ports:
+        - containerPort: 5002
+          name: http
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "128Mi"
+          limits:
+            cpu: "500m"
+            memory: "256Mi"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 5002
+          initialDelaySeconds: 10
+          periodSeconds: 15
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 5002
+          initialDelaySeconds: 5
+          periodSeconds: 10

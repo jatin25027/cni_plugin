@@ -1,0 +1,9 @@
+###############################################################################
+# Kubernetes Namespace for CNI Benchmark
+###############################################################################
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cni-benchmark
+  labels:
+    purpose: cni-comparison

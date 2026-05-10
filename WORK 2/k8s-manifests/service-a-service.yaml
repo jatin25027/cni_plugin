@@ -1,0 +1,22 @@
+# =============================================================================
+# Service A — NodePort Service (External Access)
+# Exposed on port 30080 on ALL nodes
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: service-a
+  namespace: cni-benchmark
+  labels:
+    app: service-a
+    tier: frontend
+spec:
+  type: NodePort
+  selector:
+    app: service-a
+  ports:
+  - port: 5000
+    targetPort: 5000
+    nodePort: 30080
+    protocol: TCP
+    name: http

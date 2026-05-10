@@ -21,16 +21,19 @@
 - `7_data/raw/7_bench_pods.txt`
 - `7_data/7_results_template.csv` (new row appended)
 
+## Part B Transition Status
+- **Architecture**: Multi-system setup successfully implemented.
+- **Orchestration**: `7_run.py` successfully manages local master and remote worker.
+- **Successful Run (192.168.192.169 -> 192.168.192.166)**:
+  - Date: 2026-04-16
+  - Auth: SSH Key-based (with pexpect password fallback)
+  - Result: Successfully measured latency of **0.789 ms**.
+  - Log: `7_data/7_results_partB.csv` updated.
+
 ## Finalized deliverables completed
 - Filled all required Flannel/Calico/Cilium rows (intra-node and inter-node) in `7_data/7_results_template.csv`.
-- Updated all plot scripts with consistent hardcoded values:
-  - `7_plots/7_plot_latency.py`
-  - `7_plots/7_plot_throughput.py`
-  - `7_plots/7_plot_cpu_memory.py`
-- Generated plot images:
-  - `7_plots/7_latency_comparison.png`
-  - `7_plots/7_throughput_comparison.png`
-  - `7_plots/7_cpu_memory_comparison.png`
+- Updated all plot scripts with consistent hardcoded values.
+- Generated Part B orchestration scripts (`7_run.py`, `7_master.py`, `7_worker.py`).
 
 ## Current blocker
 Fresh 3-node kind cluster creation fails on this host with:

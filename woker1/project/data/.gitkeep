@@ -1,0 +1,4 @@
+# CNI Benchmark - Placeholder for result data
+# JSON result files from benchmark.sh will be stored here automatically.
+# Files naming pattern: <cni>_<timestamp>.json
+# Example: flannel_20240417_120000.json

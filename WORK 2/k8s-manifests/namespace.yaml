@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cni-benchmark
+  labels:
+    app.kubernetes.io/part-of: cni-benchmark
+    purpose: cni-performance-testing

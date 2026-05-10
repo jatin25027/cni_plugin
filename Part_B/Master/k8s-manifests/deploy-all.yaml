@@ -1,0 +1,1467 @@
+###############################################################################
+# COMPLETE CNI Benchmark Deployment - Distributed Chat Ledger
+# Uses python:3.11-slim image
+###############################################################################
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cni-benchmark
+
+---
+# ==================== SERVICE C (Database Storage) - Worker-2 ====================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: service-c-code
+  namespace: cni-benchmark
+data:
+  app.py: |
+    import os, time, json, urllib.parse, math
+    from http.server import HTTPServer, BaseHTTPRequestHandler
+
+    DATABASE = []
+    PERSISTENT_FILE = "/var/lib/cni-ledger/leaderboard.json"
+    FILE_INDEX = "/var/lib/cni-ledger/files.json"
+    UPLOAD_DIR = "/var/lib/cni-ledger/uploads"
+
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+    def load_leaderboard():
+      if os.path.exists(PERSISTENT_FILE):
+        try:
+          with open(PERSISTENT_FILE, "r") as f:
+            return json.load(f)
+        except:
+          pass
+      return {"Flannel": {}, "Calico": {}, "Cilium": {}}
+
+    def save_leaderboard(board):
+      try:
+        with open(PERSISTENT_FILE, "w") as f:
+          json.dump(board, f)
+      except:
+        pass
+
+    def load_files():
+      if os.path.exists(FILE_INDEX):
+        try:
+          with open(FILE_INDEX, "r") as f:
+            return json.load(f)
+        except:
+          pass
+      return []
+
+    def save_files(files):
+      try:
+        with open(FILE_INDEX, "w") as f:
+          json.dump(files, f)
+      except:
+        pass
+
+    FILES = load_files()
+
+    def next_message_id():
+      highest = 0
+      for row in DATABASE:
+        try:
+          highest = max(highest, int(row.get("id", 0) or 0))
+        except:
+          pass
+      return highest + 1
+
+    def get_cpu_load():
+      try:
+        return round(os.getloadavg()[0], 2)
+      except:
+        return 0.0
+
+    def percentile(values, pct):
+      if not values:
+        return 0.0
+      arr = sorted(values)
+      if len(arr) == 1:
+        return round(arr[0], 2)
+      idx = (len(arr) - 1) * pct
+      lo = int(math.floor(idx))
+      hi = int(math.ceil(idx))
+      if lo == hi:
+        return round(arr[lo], 2)
+      return round(arr[lo] + (arr[hi] - arr[lo]) * (idx - lo), 2)
+
+    def stddev(values):
+      if not values:
+        return 0.0
+      mean = sum(values) / len(values)
+      var = sum((v - mean) ** 2 for v in values) / len(values)
+      return round(math.sqrt(var), 2)
+
+    def safe_name(name):
+      cleaned = os.path.basename(name or "upload.bin").strip()
+      return cleaned if cleaned else "upload.bin"
+
+    def human_size(size_bytes):
+      size = float(size_bytes or 0)
+      units = ["B", "KB", "MB", "GB"]
+      idx = 0
+      while size >= 1024 and idx < len(units) - 1:
+        size /= 1024.0
+        idx += 1
+      return f"{size:.1f} {units[idx]}"
+
+    def kind_from_type(content_type):
+      ctype = (content_type or "").lower()
+      if ctype.startswith("image/"):
+        return "image"
+      if ctype.startswith("video/"):
+        return "video"
+      return "file"
+
+    def auto_load_stats(records, now_ts):
+      recent_auto = [m for m in records if now_ts - m.get("timestamp", 0) <= 30 and str(m.get("text", "")).startswith("[AUTO|")]
+      if not recent_auto:
+        return {
+          "events_30s": 0,
+          "rps_30s": 0.0,
+          "mode": "idle",
+          "session": "--"
+        }
+
+      mode_count = {}
+      session_count = {}
+      for row in recent_auto:
+        text = str(row.get("text", ""))
+        parts = text.split("|")
+        if len(parts) >= 4:
+          mode = parts[1]
+          sess = parts[2]
+          mode_count[mode] = mode_count.get(mode, 0) + 1
+          session_count[sess] = session_count.get(sess, 0) + 1
+
+      dominant_mode = max(mode_count.items(), key=lambda x: x[1])[0] if mode_count else "mixed"
+      dominant_session = max(session_count.items(), key=lambda x: x[1])[0] if session_count else "--"
+      return {
+        "events_30s": len(recent_auto),
+        "rps_30s": round(len(recent_auto) / 30.0, 2),
+        "mode": dominant_mode,
+        "session": dominant_session
+      }
+
+    def delete_file_record(file_id):
+      target = next((f for f in FILES if int(f.get("id", 0)) == int(file_id)), None)
+      if not target:
+        return False
+      try:
+        file_path = target.get("path", "")
+        if file_path and os.path.exists(file_path):
+          os.remove(file_path)
+      except:
+        pass
+      FILES[:] = [f for f in FILES if int(f.get("id", 0)) != int(file_id)]
+      DATABASE[:] = [m for m in DATABASE if int(m.get("file_id", -1) or -1) != int(file_id)]
+      save_files(FILES)
+      return True
+
+    def delete_message_record(message_id):
+      target = next((m for m in DATABASE if int(m.get("id", 0)) == int(message_id)), None)
+      if not target:
+        return False
+      if target.get("type") == "file" and target.get("file_id") is not None:
+        return delete_file_record(int(target.get("file_id")))
+      DATABASE[:] = [m for m in DATABASE if int(m.get("id", 0)) != int(message_id)]
+      return True
+
+    def clear_all_data():
+      for row in list(FILES):
+        try:
+          file_path = row.get("path", "")
+          if file_path and os.path.exists(file_path):
+            os.remove(file_path)
+        except:
+          pass
+      FILES.clear()
+      DATABASE.clear()
+      save_files(FILES)
+      save_leaderboard({"Flannel": {}, "Calico": {}, "Cilium": {}})
+
+    def health_grade(p95, jitter, data_rate):
+      if p95 <= 15 and jitter <= 5 and data_rate >= 0.2:
+        return "Excellent"
+      if p95 <= 30 and jitter <= 10:
+        return "Good"
+      if p95 <= 60 and jitter <= 20:
+        return "Fair"
+      return "Needs Tuning"
+
+    def update_metrics_and_board():
+      now = time.time()
+      active_cni = os.environ.get("ACTIVE_CNI", "Flannel")
+      recent_records = [m for m in DATABASE if now - m["timestamp"] <= 5.0]
+      throughput = round(len(recent_records) / 5.0, 2) if DATABASE else 0.0
+      latencies = [float(m.get("cni_latency_ms", 0) or 0) for m in DATABASE]
+      avg_latency = round(sum(latencies) / len(latencies), 2) if latencies else 0.0
+      p95 = percentile(latencies, 0.95)
+      p99 = percentile(latencies, 0.99)
+      jitter = stddev(latencies)
+      bytes_recent = sum(int(m.get("payload_bytes", 0) or 0) for m in recent_records)
+      data_rate_mbps = round((bytes_recent / 5.0) / (1024 * 1024), 3)
+      cpu = get_cpu_load()
+      grade = health_grade(p95, jitter, data_rate_mbps)
+      auto_stats = auto_load_stats(DATABASE, now)
+
+      board = load_leaderboard()
+      if active_cni not in board:
+        board[active_cni] = {}
+      record = board.get(active_cni, {})
+      record["max_throughput"] = max(record.get("max_throughput", 0.0), throughput)
+      record["avg_latency"] = avg_latency if avg_latency > 0 else record.get("avg_latency", 0.0)
+      record["max_cpu"] = max(record.get("max_cpu", 0.0), cpu)
+      record["best_p95"] = p95 if record.get("best_p95") is None else min(record.get("best_p95", p95), p95)
+      board[active_cni] = record
+      save_leaderboard(board)
+
+      metrics = {
+        "active_cni": active_cni,
+        "cpu_load_1m": cpu,
+        "avg_latency_ms": avg_latency,
+        "p95_latency_ms": p95,
+        "p99_latency_ms": p99,
+        "jitter_ms": jitter,
+        "throughput_rps": throughput,
+        "data_rate_mbps": data_rate_mbps,
+        "health_grade": grade,
+        "auto_events_30s": auto_stats["events_30s"],
+        "auto_rps_30s": auto_stats["rps_30s"],
+        "auto_mode": auto_stats["mode"],
+        "auto_session": auto_stats["session"],
+        "total_records": len(DATABASE),
+        "total_files": len(FILES)
+      }
+      return board, metrics
+
+    HTML_DASHBOARD = """
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <title>Worker-2 Performance Backend</title>
+      <style>
+        :root {
+          --bg: #0f111a;
+          --panel: #161b25;
+          --panel-2: #1e2532;
+          --text: #e7ecf3;
+          --muted: #9aa7b8;
+          --line: #2c3648;
+          --accent: #7aa2f7;
+          --good: #8bd5a1;
+        }
+        * { box-sizing: border-box; }
+        body { margin: 0; background: linear-gradient(140deg, #0f111a, #121826); color: var(--text); font-family: 'Inter', 'Segoe UI', sans-serif; }
+        .container { max-width: 1420px; margin: 0 auto; padding: 22px; }
+        .hero { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 20px; margin-bottom: 14px; }
+        .title { font-size: 26px; margin: 0 0 6px; color: #f5e0dc; }
+        .subtitle { margin: 0; color: var(--muted); }
+        .status { margin-top: 12px; display: inline-block; background: #1d2736; border: 1px solid #34435e; color: #c6d7ff; padding: 6px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+        .kpi-grid { display: grid; grid-template-columns: repeat(5, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
+        .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
+        .kpi .k { font-size: 12px; color: var(--muted); margin-bottom: 7px; }
+        .kpi .v { font-size: 21px; font-weight: 700; color: #f2f6ff; }
+        .layout { display: grid; grid-template-columns: 1.35fr 1fr; gap: 12px; }
+        .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px; }
+        .panel h3 { margin: 0 0 10px; font-size: 15px; color: #d4def0; }
+        .leaderboard { display: grid; grid-template-columns: repeat(3, minmax(180px, 1fr)); gap: 10px; margin-bottom: 12px; }
+        .lb-card { background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; padding: 11px; }
+        .lb-name { font-weight: 700; margin-bottom: 7px; }
+        .lb-row { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 5px; color: var(--muted); }
+        .lb-row b { color: #e6edf9; }
+        .grade { padding: 4px 8px; border-radius: 999px; border: 1px solid #2f3e56; background: #1a2636; color: #cde0ff; font-size: 12px; font-weight: 700; }
+        table { width: 100%; border-collapse: collapse; font-size: 12px; table-layout: fixed; }
+        th, td { border-bottom: 1px solid var(--line); padding: 9px; text-align: left; vertical-align: top; overflow-wrap: anywhere; word-break: break-word; }
+        th { color: #c8d5e7; font-weight: 600; }
+        .tag { display: inline-block; padding: 3px 7px; border-radius: 8px; background: #1f2b3d; border: 1px solid #344766; font-size: 11px; }
+        .media-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; }
+        .media-item { background: #121927; border: 1px solid var(--line); border-radius: 10px; padding: 8px; }
+        .media-item img, .media-item video { width: 100%; max-height: 140px; object-fit: cover; border-radius: 8px; background: #0e131d; }
+        .media-meta { color: var(--muted); font-size: 12px; margin-top: 6px; line-height: 1.4; }
+        .media-actions a { color: var(--accent); text-decoration: none; margin-right: 10px; font-size: 12px; }
+        .hint { color: #8fa0b9; font-size: 12px; margin-top: 8px; }
+        .truncate { display: inline-block; max-width: 430px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+        .auto-strip { margin-top: 10px; display: grid; grid-template-columns: repeat(4, minmax(120px, 1fr)); gap: 8px; }
+        .mini { background: #131a28; border: 1px solid var(--line); border-radius: 10px; padding: 8px; }
+        .mini .k { color: var(--muted); font-size: 11px; }
+        .mini .v { color: #e8efff; font-size: 15px; font-weight: 700; margin-top: 3px; }
+        .toolbar { display:flex; gap:8px; align-items:center; justify-content:flex-end; margin-top:10px; }
+        .btn-danger { border:1px solid #5a2d3c; background:#2c1820; color:#ffcad8; border-radius:8px; padding:6px 10px; font-size:12px; cursor:pointer; }
+        .btn-danger:hover { background:#3a1d28; }
+        .btn-mini { border:1px solid #334a6e; background:#1b2638; color:#d8e8ff; border-radius:7px; padding:4px 8px; font-size:11px; cursor:pointer; }
+        .btn-mini-danger { border-color:#644050; background:#31202a; color:#ffd2de; }
+      </style>
+      <script>
+        function esc(t) {
+          return (t || '').replace(/[&<>\"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c]));
+        }
+
+        function fetchData() {
+          fetch('/data').then(r => r.json()).then(data => {
+            const m = data.metrics || {};
+            document.getElementById('active-cni').innerText = m.active_cni || '--';
+            document.getElementById('cpu-load').innerText = (m.cpu_load_1m || 0) + ' load';
+            document.getElementById('avg-lat').innerText = (m.avg_latency_ms || 0) + ' ms';
+            document.getElementById('p95-lat').innerText = (m.p95_latency_ms || 0) + ' ms';
+            document.getElementById('p99-lat').innerText = (m.p99_latency_ms || 0) + ' ms';
+            document.getElementById('jitter').innerText = (m.jitter_ms || 0) + ' ms';
+            document.getElementById('throughput').innerText = (m.throughput_rps || 0) + ' req/s';
+            document.getElementById('data-rate').innerText = (m.data_rate_mbps || 0) + ' MB/s';
+            document.getElementById('records').innerText = m.total_records || 0;
+            document.getElementById('files-total').innerText = m.total_files || 0;
+            document.getElementById('health-grade').innerText = m.health_grade || '--';
+            document.getElementById('auto-events').innerText = m.auto_events_30s || 0;
+            document.getElementById('auto-rps').innerText = (m.auto_rps_30s || 0) + ' req/s';
+            document.getElementById('auto-mode').innerText = m.auto_mode || '--';
+            document.getElementById('auto-session').innerText = m.auto_session || '--';
+
+            ['Flannel', 'Calico', 'Cilium'].forEach(cni => {
+              const row = (data.leaderboard || {})[cni] || {};
+              document.getElementById(cni + '-lat').innerText = (row.avg_latency || 0) + ' ms';
+              document.getElementById(cni + '-tps').innerText = (row.max_throughput || 0) + ' req/s';
+              document.getElementById(cni + '-cpu').innerText = (row.max_cpu || 0) + ' load';
+              document.getElementById(cni + '-p95').innerText = (row.best_p95 || 0) + ' ms';
+            });
+
+            const tbody = document.getElementById('tbody');
+            tbody.innerHTML = '';
+            (data.messages || []).slice(0, 100).forEach(msg => {
+              if ((msg.text || '').startsWith('[AUTO|')) return;
+              const payload = msg.type === 'file'
+                ? `<a class="truncate" href="/files/${msg.file_id}" target="_blank" title="${esc(msg.text)}">${esc(msg.text)}</a> <span style="color:#7f8ea5">(${msg.file_size_human || ''})</span>`
+                : `<span class="truncate" title="${esc(msg.text)}">${esc(msg.text)}</span>`;
+              const action = msg.type === 'file'
+                ? `<button class="btn-mini btn-mini-danger" onclick="deleteFile(${msg.file_id})">Delete</button>`
+                : `<button class="btn-mini btn-mini-danger" onclick="deleteMessage(${msg.id})">Delete</button>`;
+              tbody.innerHTML += `<tr>
+                <td>${new Date(msg.timestamp * 1000).toLocaleTimeString()}</td>
+                <td><span class="tag">${esc(msg.sender)}</span></td>
+                <td>${payload}</td>
+                <td>${esc(msg.active_cni || '--')}</td>
+                <td><span class="tag">${msg.cni_latency_ms || 0} ms</span></td>
+                <td>${action}</td>
+              </tr>`;
+            });
+
+            const grid = document.getElementById('files');
+            grid.innerHTML = '';
+            (data.files || []).slice(0, 8).forEach(f => {
+              const media = f.kind === 'image'
+                ? `<img src="/media/${f.id}" alt="${esc(f.original_name)}">`
+                : (f.kind === 'video'
+                  ? `<div class="hint">Video file (${esc(f.size_human || '')})</div>`
+                  : `<div class="hint">No preview available</div>`);
+
+              grid.innerHTML += `<div class="media-item">
+                ${media}
+                <div class="media-meta"><b>${esc(f.original_name)}</b><br>${esc(f.sender)} | ${f.size_human || ''}</div>
+                <div class="media-actions"><a href="/media/${f.id}" target="_blank">Open</a><a href="/files/${f.id}" target="_blank">Download</a><button class="btn-mini btn-mini-danger" onclick="deleteFile(${f.id})">Delete</button></div>
+              </div>`;
+            });
+          }).catch(() => {});
+        }
+
+        function deleteMessage(messageId) {
+          if (!confirm('Delete this message from backend ledger?')) return;
+          fetch('/admin/delete', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({message_id: messageId})
+          }).then(() => fetchData()).catch(() => {});
+        }
+
+        function deleteFile(fileId) {
+          if (!confirm('Delete this file and related ledger entry?')) return;
+          fetch('/admin/delete', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({file_id: fileId})
+          }).then(() => fetchData()).catch(() => {});
+        }
+
+        function clearAllData() {
+          if (!confirm('Clear all messages, files, and leaderboard data?')) return;
+          fetch('/admin/clear', { method: 'POST' }).then(() => fetchData()).catch(() => {});
+        }
+
+        setInterval(fetchData, 3000);
+        window.onload = fetchData;
+      </script>
+    </head>
+    <body>
+      <div class="container">
+        <div class="hero">
+          <h1 class="title">Worker-2 CNI Performance Backend</h1>
+          <p class="subtitle">Persistent storage and observability plane for Service A -> Service B -> Service C</p>
+          <span class="status">Live analytics refresh: 1.5s</span>
+          <div class="toolbar">
+            <button class="btn-danger" onclick="clearAllData()">Clear All Backend Data</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi"><div class="k">Active CNI</div><div class="v" id="active-cni">--</div></div>
+          <div class="kpi"><div class="k">CPU Load (1m)</div><div class="v" id="cpu-load">--</div></div>
+          <div class="kpi"><div class="k">Avg Latency</div><div class="v" id="avg-lat">--</div></div>
+          <div class="kpi"><div class="k">P95 Latency</div><div class="v" id="p95-lat">--</div></div>
+          <div class="kpi"><div class="k">P99 Latency</div><div class="v" id="p99-lat">--</div></div>
+          <div class="kpi"><div class="k">Jitter (Std Dev)</div><div class="v" id="jitter">--</div></div>
+          <div class="kpi"><div class="k">Throughput</div><div class="v" id="throughput">--</div></div>
+          <div class="kpi"><div class="k">Data Rate</div><div class="v" id="data-rate">--</div></div>
+          <div class="kpi"><div class="k">Total Records</div><div class="v" id="records">--</div></div>
+          <div class="kpi"><div class="k">Total Files</div><div class="v" id="files-total">--</div></div>
+        </div>
+
+        <div class="layout">
+          <div>
+            <div class="panel">
+              <h3>CNI Leaderboard</h3>
+              <div class="leaderboard">
+                <div class="lb-card">
+                  <div class="lb-name" style="color:#7aa2f7">Flannel</div>
+                  <div class="lb-row"><span>Avg Latency</span><b id="Flannel-lat">--</b></div>
+                  <div class="lb-row"><span>Peak Throughput</span><b id="Flannel-tps">--</b></div>
+                  <div class="lb-row"><span>Peak CPU</span><b id="Flannel-cpu">--</b></div>
+                  <div class="lb-row"><span>Best P95</span><b id="Flannel-p95">--</b></div>
+                </div>
+                <div class="lb-card">
+                  <div class="lb-name" style="color:#f5a97f">Calico</div>
+                  <div class="lb-row"><span>Avg Latency</span><b id="Calico-lat">--</b></div>
+                  <div class="lb-row"><span>Peak Throughput</span><b id="Calico-tps">--</b></div>
+                  <div class="lb-row"><span>Peak CPU</span><b id="Calico-cpu">--</b></div>
+                  <div class="lb-row"><span>Best P95</span><b id="Calico-p95">--</b></div>
+                </div>
+                <div class="lb-card">
+                  <div class="lb-name" style="color:#8bd5a1">Cilium</div>
+                  <div class="lb-row"><span>Avg Latency</span><b id="Cilium-lat">--</b></div>
+                  <div class="lb-row"><span>Peak Throughput</span><b id="Cilium-tps">--</b></div>
+                  <div class="lb-row"><span>Peak CPU</span><b id="Cilium-cpu">--</b></div>
+                  <div class="lb-row"><span>Best P95</span><b id="Cilium-p95">--</b></div>
+                </div>
+              </div>
+              <div class="hint">Overall profile quality: <span class="grade" id="health-grade">--</span></div>
+              <div class="auto-strip">
+                <div class="mini"><div class="k">Auto Events (30s)</div><div class="v" id="auto-events">--</div></div>
+                <div class="mini"><div class="k">Auto Rate (30s)</div><div class="v" id="auto-rps">--</div></div>
+                <div class="mini"><div class="k">Auto Mode</div><div class="v" id="auto-mode">--</div></div>
+                <div class="mini"><div class="k">Auto Session</div><div class="v" id="auto-session">--</div></div>
+              </div>
+            </div>
+
+            <div class="panel" style="margin-top:12px;">
+              <h3>Storage Event Ledger</h3>
+              <table>
+                <thead><tr><th>Timestamp</th><th>Origin Node</th><th>Payload</th><th>CNI</th><th>Hop Latency</th><th>Action</th></tr></thead>
+                <tbody id="tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <h3>Latest Uploaded Media</h3>
+            <div class="media-grid" id="files"></div>
+            <div class="hint">Files are persisted on Worker-2 host storage and can be opened or downloaded locally.</div>
+          </div>
+        </div>
+      </div>
+    </body>
+    </html>
+    """
+
+    class Handler(BaseHTTPRequestHandler):
+      def _send_json(self, payload, status=200):
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+      def do_GET(self):
+        if self.path == "/health":
+          self._send_json({"status": "healthy", "service": "service-c"})
+          return
+
+        if self.path == "/data":
+          board, metrics = update_metrics_and_board()
+          data = {
+            "service": "service-c",
+            "leaderboard": board,
+            "metrics": metrics,
+            "messages": list(reversed(DATABASE))[:80],
+            "files": list(reversed(FILES))[:30]
+          }
+          self._send_json(data)
+          return
+
+        if self.path.startswith("/files/") or self.path.startswith("/media/"):
+          is_media = self.path.startswith("/media/")
+          try:
+            file_id = int(self.path.split("/")[-1])
+          except:
+            self._send_json({"error": "invalid file id"}, 400)
+            return
+
+          file_row = next((f for f in FILES if f.get("id") == file_id), None)
+          if not file_row or not os.path.exists(file_row.get("path", "")):
+            self._send_json({"error": "file not found"}, 404)
+            return
+
+          self.send_response(200)
+          self.send_header("Content-Type", file_row.get("content_type", "application/octet-stream"))
+          if is_media:
+            self.send_header("Content-Disposition", f'inline; filename="{file_row.get("original_name", "download.bin")}"')
+          else:
+            self.send_header("Content-Disposition", f'attachment; filename="{file_row.get("original_name", "download.bin")}"')
+          self.send_header("Content-Length", str(os.path.getsize(file_row["path"])))
+          self.end_headers()
+          with open(file_row["path"], "rb") as f:
+            while True:
+              chunk = f.read(1024 * 1024)
+              if not chunk:
+                break
+              self.wfile.write(chunk)
+          return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.end_headers()
+        self.wfile.write(HTML_DASHBOARD.encode())
+
+      def do_POST(self):
+        if self.path == "/data":
+          content_length = int(self.headers.get("Content-Length", "0"))
+          post_data = self.rfile.read(content_length)
+          try:
+            payload = json.loads(post_data or b"{}")
+            text_payload = payload.get("text", "")
+            record = {
+              "id": next_message_id(),
+              "type": "text",
+              "text": text_payload,
+              "sender": payload.get("sender_node", "unknown"),
+              "timestamp": time.time(),
+              "active_cni": os.environ.get("ACTIVE_CNI", "Flannel"),
+              "cni_latency_ms": payload.get("latency_ms", 0),
+              "payload_bytes": len((text_payload or "").encode("utf-8"))
+            }
+            DATABASE.append(record)
+            self._send_json({"status": "stored", "record": record})
+          except Exception as e:
+            self._send_json({"status": "error", "message": str(e)}, 400)
+          return
+
+        if self.path == "/upload":
+          content_length = int(self.headers.get("Content-Length", "0"))
+          file_data = self.rfile.read(content_length)
+          sender = self.headers.get("X-Sender-Node", "unknown")
+          content_type = self.headers.get("X-Content-Type", "application/octet-stream")
+          original_name = safe_name(urllib.parse.unquote(self.headers.get("X-Filename", "upload.bin")))
+          latency_ms = float(self.headers.get("X-Latency-Ms", "0") or 0)
+
+          file_id = (max([f.get("id", 0) for f in FILES]) + 1) if FILES else 1
+          ext = os.path.splitext(original_name)[1]
+          stored_name = f"{int(time.time())}_{file_id}{ext}"
+          file_path = os.path.join(UPLOAD_DIR, stored_name)
+
+          with open(file_path, "wb") as f:
+            f.write(file_data)
+
+          file_row = {
+            "id": file_id,
+            "original_name": original_name,
+            "stored_name": stored_name,
+            "path": file_path,
+            "content_type": content_type,
+            "kind": kind_from_type(content_type),
+            "size_bytes": len(file_data),
+            "size_human": human_size(len(file_data)),
+            "sender": sender,
+            "timestamp": time.time(),
+            "active_cni": os.environ.get("ACTIVE_CNI", "Flannel"),
+            "cni_latency_ms": round(latency_ms, 2)
+          }
+          FILES.append(file_row)
+          save_files(FILES)
+
+          DATABASE.append({
+            "id": next_message_id(),
+            "type": "file",
+            "file_id": file_id,
+            "text": file_row["original_name"],
+            "file_size_human": file_row["size_human"],
+            "sender": sender,
+            "timestamp": file_row["timestamp"],
+            "active_cni": file_row["active_cni"],
+            "cni_latency_ms": file_row["cni_latency_ms"],
+            "payload_bytes": file_row["size_bytes"]
+          })
+
+          self._send_json({"status": "stored", "file": file_row})
+          return
+
+        if self.path == "/admin/delete":
+          content_length = int(self.headers.get("Content-Length", "0"))
+          post_data = self.rfile.read(content_length)
+          try:
+            payload = json.loads(post_data or b"{}")
+          except:
+            payload = {}
+
+          if payload.get("file_id") is not None:
+            ok = delete_file_record(int(payload.get("file_id")))
+            self._send_json({"status": "ok" if ok else "not_found", "type": "file"}, 200 if ok else 404)
+            return
+
+          if payload.get("message_id") is not None:
+            ok = delete_message_record(int(payload.get("message_id")))
+            self._send_json({"status": "ok" if ok else "not_found", "type": "message"}, 200 if ok else 404)
+            return
+
+          self._send_json({"status": "error", "message": "message_id or file_id required"}, 400)
+          return
+
+        if self.path == "/admin/clear":
+          clear_all_data()
+          self._send_json({"status": "ok", "message": "all backend data cleared"})
+          return
+
+        self._send_json({"error": "unsupported route"}, 404)
+
+      def log_message(self, fmt, *args):
+        pass
+
+    HTTPServer(("0.0.0.0", 5002), Handler).serve_forever()
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: service-c
+  namespace: cni-benchmark
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: service-c
+  template:
+    metadata:
+      labels:
+        app: service-c
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: worker-2
+      containers:
+      - name: service-c
+        image: python:3.11-slim
+        command: ["python", "/app/app.py"]
+        ports:
+        - containerPort: 5002
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: ACTIVE_CNI
+          value: "Flannel"
+        volumeMounts:
+        - name: code
+          mountPath: /app
+        - name: persistent-data
+          mountPath: /var/lib/cni-ledger
+      volumes:
+      - name: code
+        configMap:
+          name: service-c-code
+      - name: persistent-data
+        hostPath:
+          path: /var/lib/cni-benchmark-ledger
+          type: DirectoryOrCreate
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: service-c
+  namespace: cni-benchmark
+spec:
+  type: NodePort
+  selector:
+    app: service-c
+  ports:
+  - port: 5002
+    targetPort: 5002
+    nodePort: 30081
+
+---
+# ==================== SERVICE B (API Router) - Worker-2 ====================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: service-b-code
+  namespace: cni-benchmark
+data:
+  app.py: |
+    import os, time, json, urllib.request, urllib.parse
+    from http.server import HTTPServer, BaseHTTPRequestHandler
+
+    SERVICE_C_BASE = os.environ.get("SERVICE_C_BASE", "http://service-c.cni-benchmark.svc.cluster.local:5002")
+    SERVICE_C_DATA = os.environ.get("SERVICE_C_URL", f"{SERVICE_C_BASE}/data")
+    SERVICE_C_UPLOAD = os.environ.get("SERVICE_C_UPLOAD", f"{SERVICE_C_BASE}/upload")
+
+    class Handler(BaseHTTPRequestHandler):
+      def _send_json(self, payload, status=200):
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+      def do_GET(self):
+        if self.path == "/health":
+          self._send_json({"status": "healthy", "service": "service-b"})
+          return
+
+        if self.path == "/history":
+          try:
+            with urllib.request.urlopen(SERVICE_C_DATA, timeout=20) as r:
+              payload = r.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+          except Exception as e:
+            self._send_json({"error": str(e)}, 502)
+          return
+
+        if self.path.startswith("/download") or self.path.startswith("/media"):
+          try:
+            query = urllib.parse.urlparse(self.path).query
+            file_id = urllib.parse.parse_qs(query).get("id", [""])[0]
+            if not file_id:
+              self._send_json({"error": "missing id"}, 400)
+              return
+            target = f"{SERVICE_C_BASE}/files/{file_id}" if self.path.startswith("/download") else f"{SERVICE_C_BASE}/media/{file_id}"
+            with urllib.request.urlopen(target, timeout=900) as r:
+              content_type = r.headers.get("Content-Type", "application/octet-stream")
+              disposition = r.headers.get("Content-Disposition")
+              content_length = r.headers.get("Content-Length")
+
+              self.send_response(200)
+              self.send_header("Content-Type", content_type)
+              if disposition:
+                self.send_header("Content-Disposition", disposition)
+              if content_length:
+                self.send_header("Content-Length", content_length)
+              self.end_headers()
+              while True:
+                chunk = r.read(1024 * 1024)
+                if not chunk:
+                  break
+                self.wfile.write(chunk)
+          except Exception as e:
+            self._send_json({"error": str(e)}, 502)
+          return
+
+        self._send_json({"error": "unsupported route"}, 404)
+
+      def do_POST(self):
+        if self.path == "/process":
+          start = time.time()
+          content_length = int(self.headers.get("Content-Length", "0"))
+          post_data = self.rfile.read(content_length)
+
+          try:
+            payload = json.loads(post_data or b"{}")
+            time.sleep(0.005)
+            hop_time_ms = round((time.time() - start) * 1000, 2)
+
+            db_payload = {
+              "text": payload.get("text", ""),
+              "sender_node": payload.get("node", "unknown"),
+              "latency_ms": hop_time_ms
+            }
+            req = urllib.request.Request(
+              SERVICE_C_DATA,
+              data=json.dumps(db_payload).encode(),
+              headers={"Content-Type": "application/json"}
+            )
+            with urllib.request.urlopen(req, timeout=20) as r:
+              _ = r.read()
+
+            final_ms = round((time.time() - start) * 1000, 2)
+            self._send_json({"status": "success", "total_processing": final_ms, "hop_latency": hop_time_ms})
+          except Exception as e:
+            self._send_json({"status": "error", "error": str(e)}, 502)
+          return
+
+        if self.path == "/upload":
+          start = time.time()
+          content_length = int(self.headers.get("Content-Length", "0"))
+          body = self.rfile.read(content_length)
+          sender = self.headers.get("X-Sender-Node", "unknown")
+          filename = self.headers.get("X-Filename", "upload.bin")
+          content_type = self.headers.get("X-Content-Type", "application/octet-stream")
+
+          try:
+            time.sleep(0.005)
+            hop_time_ms = round((time.time() - start) * 1000, 2)
+            req = urllib.request.Request(
+              SERVICE_C_UPLOAD,
+              data=body,
+              headers={
+                "Content-Type": "application/octet-stream",
+                "X-Filename": filename,
+                "X-Content-Type": content_type,
+                "X-Sender-Node": sender,
+                "X-Latency-Ms": str(hop_time_ms)
+              }
+            )
+            with urllib.request.urlopen(req, timeout=1200) as r:
+              response = r.read()
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+          except Exception as e:
+            self._send_json({"status": "error", "error": str(e)}, 502)
+          return
+
+        self._send_json({"error": "unsupported route"}, 404)
+
+      def log_message(self, fmt, *args):
+        pass
+
+    HTTPServer(("0.0.0.0", 5001), Handler).serve_forever()
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: service-b
+  namespace: cni-benchmark
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: service-b
+  template:
+    metadata:
+      labels:
+        app: service-b
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: worker-2
+      containers:
+      - name: service-b
+        image: python:3.11-slim
+        command: ["python", "/app/app.py"]
+        ports:
+        - containerPort: 5001
+        env:
+        - name: SERVICE_C_URL
+          value: "http://service-c.cni-benchmark.svc.cluster.local:5002/data"
+        volumeMounts:
+        - name: code
+          mountPath: /app
+      volumes:
+      - name: code
+        configMap:
+          name: service-b-code
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: service-b
+  namespace: cni-benchmark
+spec:
+  selector:
+    app: service-b
+  ports:
+  - port: 5001
+    targetPort: 5001
+
+---
+# ==================== SERVICE A (Frontend UI) - Worker-1 ====================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: service-a-code
+  namespace: cni-benchmark
+data:
+  app.py: |
+    import os, json, urllib.request, urllib.parse
+    from http.server import HTTPServer, BaseHTTPRequestHandler
+
+    SERVICE_B = os.environ.get("SERVICE_B_URL", "http://service-b.cni-benchmark.svc.cluster.local:5001")
+
+    HTML_PAGE = """
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <title>Worker-1 CNI Test Console</title>
+      <style>
+        :root {
+          --bg: #0f111a;
+          --panel: #161b25;
+          --panel-2: #1f2735;
+          --line: #2f3b50;
+          --text: #e8edf4;
+          --muted: #9aa7b8;
+          --accent: #7aa2f7;
+        }
+        * { box-sizing: border-box; }
+        body { margin: 0; font-family: 'Inter', 'Segoe UI', sans-serif; background: linear-gradient(145deg, #0f111a, #141b2a); color: var(--text); }
+        .container { max-width: 1450px; margin: 0 auto; padding: 18px; }
+        .hero { background: var(--panel); border: 1px solid var(--line); border-radius: 15px; padding: 16px; margin-bottom: 12px; }
+        .hero h1 { margin: 0 0 6px; font-size: 24px; }
+        .hero p { margin: 0; color: var(--muted); }
+        .badge { margin-top: 10px; display: inline-block; font-size: 12px; border-radius: 999px; border: 1px solid #374867; background: #1c2738; color: #c8d9fb; padding: 6px 10px; }
+        .layout { display: grid; grid-template-columns: 1.2fr 1fr; gap: 10px; }
+        .card { background: var(--panel); border: 1px solid var(--line); border-radius: 13px; padding: 12px; }
+        .card h3 { margin: 0 0 10px; font-size: 15px; color: #d8e2f1; }
+        .chat-box { height: 440px; overflow-y: auto; overflow-x: hidden; border: 1px solid var(--line); border-radius: 10px; background: #101624; padding: 10px; }
+        .msg { background: linear-gradient(140deg, #1a2233, #222d40); border: 1px solid #32425f; border-radius: 10px; margin-bottom: 8px; padding: 8px; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+        .msg-text { display: block; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #eef4ff; font-weight: 600; }
+        .meta { font-size: 11px; color: #9fb0c8; margin-bottom: 4px; }
+        .mtr { font-size: 12px; color: #a9e7b9; }
+        .row { display: flex; gap: 8px; margin-top: 10px; }
+        input[type="text"], input[type="number"], select { width: 100%; border-radius: 9px; border: 1px solid #3b4a66; background: #111a29; color: var(--text); padding: 9px; }
+        input[type="file"] { width: 100%; border-radius: 9px; border: 1px solid #3b4a66; background: #111a29; color: var(--text); padding: 8px; }
+        button { border: none; border-radius: 9px; background: linear-gradient(145deg, #7aa2f7, #8b9bff); color: #0e1420; font-weight: 700; padding: 9px 12px; cursor: pointer; }
+        .btn-alt { background: linear-gradient(145deg, #8bd5a1, #9ad9c1); }
+        .btn-stop { background: linear-gradient(145deg, #f38ba8, #f5a97f); }
+        button:disabled { opacity: 0.55; cursor: wait; }
+        .hint { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.4; }
+        .stat-grid { display: grid; grid-template-columns: repeat(2, minmax(130px, 1fr)); gap: 8px; margin-bottom: 10px; }
+        .stat { background: #121a29; border: 1px solid var(--line); border-radius: 10px; padding: 9px; }
+        .stat .k { font-size: 11px; color: var(--muted); }
+        .stat .v { font-size: 18px; font-weight: 700; color: #f2f6ff; }
+        .control-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+        .control-grid .full { grid-column: 1 / span 2; }
+        .status-line { margin-top: 8px; font-size: 12px; color: #c9d8ef; }
+        .preset { font-size: 12px; color: #c2d2e9; border: 1px solid #3a4b67; background: #172234; padding: 5px 8px; border-radius: 8px; cursor: pointer; }
+        .media-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)); gap: 8px; }
+        .media-item { background: #111927; border: 1px solid var(--line); border-radius: 10px; padding: 7px; }
+        .media-item img, .media-item video { width: 100%; max-height: 120px; object-fit: cover; border-radius: 7px; background: #0d1420; }
+        .media-meta { font-size: 11px; color: var(--muted); margin-top: 5px; line-height: 1.35; }
+        .media-actions a { color: var(--accent); text-decoration: none; margin-right: 8px; font-size: 11px; }
+      </style>
+      <script>
+        let loadTimer = null;
+        let loadStartedAt = 0;
+        let loadDurationMs = 0;
+        let tokenBucket = 0;
+        let generatedCount = 0;
+        let successCount = 0;
+        let failedCount = 0;
+        let inFlight = 0;
+        let activeSessionId = '--';
+
+        function esc(t) {
+          return (t || '').replace(/[&<>\"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c]));
+        }
+
+        function setBusy(id, value) {
+          const el = document.getElementById(id);
+          if (el) el.disabled = value;
+        }
+
+        function randomText(size) {
+          const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+          let out = '';
+          for (let i = 0; i < size; i++) {
+            out += chars.charAt(Math.floor(Math.random() * chars.length));
+            if (i > 0 && i % 12 === 0) out += ' ';
+          }
+          return out;
+        }
+
+        function parseNum(id, fallback) {
+          const n = Number((document.getElementById(id).value || '').trim());
+          return Number.isFinite(n) ? n : fallback;
+        }
+
+        function applyPreset(name) {
+          if (name === 'latency') {
+            document.getElementById('mode').value = 'constant';
+            document.getElementById('const-rps').value = '2';
+            document.getElementById('min-rps').value = '2';
+            document.getElementById('max-rps').value = '5';
+            document.getElementById('duration').value = '60';
+            document.getElementById('min-size').value = '64';
+            document.getElementById('max-size').value = '128';
+          }
+          if (name === 'throughput') {
+            document.getElementById('mode').value = 'constant';
+            document.getElementById('const-rps').value = '35';
+            document.getElementById('min-rps').value = '20';
+            document.getElementById('max-rps').value = '60';
+            document.getElementById('duration').value = '60';
+            document.getElementById('min-size').value = '4096';
+            document.getElementById('max-size').value = '16384';
+          }
+          if (name === 'realistic') {
+            document.getElementById('mode').value = 'fluctuate';
+            document.getElementById('const-rps').value = '10';
+            document.getElementById('min-rps').value = '4';
+            document.getElementById('max-rps').value = '30';
+            document.getElementById('duration').value = '90';
+            document.getElementById('min-size').value = '256';
+            document.getElementById('max-size').value = '4096';
+          }
+          updateModeUI();
+        }
+
+        function updateModeUI() {
+          const mode = document.getElementById('mode').value;
+          document.getElementById('const-wrap').style.display = mode === 'constant' ? 'block' : 'none';
+          document.getElementById('fluct-wrap').style.display = mode === 'fluctuate' ? 'grid' : 'none';
+        }
+
+        function currentTargetRps(elapsedMs) {
+          const mode = document.getElementById('mode').value;
+          if (mode === 'constant') {
+            return Math.max(0.1, parseNum('const-rps', 2));
+          }
+          const minR = Math.max(0.1, parseNum('min-rps', 2));
+          const maxR = Math.max(minR, parseNum('max-rps', 10));
+          const wave = 0.5 + 0.5 * Math.sin((elapsedMs / 1000) * (2 * Math.PI / 5));
+          return minR + (maxR - minR) * wave;
+        }
+
+        function updateLoadStatus(extra) {
+          const line = document.getElementById('load-status');
+          const elapsed = loadTimer ? ((Date.now() - loadStartedAt) / 1000).toFixed(1) : '0.0';
+          line.innerText = `Load Status: ${loadTimer ? 'RUNNING' : 'IDLE'} | Elapsed: ${elapsed}s | Sent: ${generatedCount} | Success: ${successCount} | Failed: ${failedCount}${extra ? ' | ' + extra : ''}`;
+        }
+
+        function startLoad() {
+          if (loadTimer) return;
+          const durationSec = Math.max(5, parseNum('duration', 30));
+          const minSize = Math.max(16, parseNum('min-size', 64));
+          const maxSize = Math.max(minSize, parseNum('max-size', 256));
+          const mode = document.getElementById('mode').value;
+
+          loadDurationMs = durationSec * 1000;
+          loadStartedAt = Date.now();
+          activeSessionId = Math.random().toString(36).slice(2, 10);
+          tokenBucket = 0;
+          generatedCount = 0;
+          successCount = 0;
+          failedCount = 0;
+
+          setBusy('start-load-btn', true);
+          setBusy('stop-load-btn', false);
+
+          loadTimer = setInterval(() => {
+            const elapsed = Date.now() - loadStartedAt;
+            if (elapsed >= loadDurationMs) {
+              stopLoad('Completed by duration');
+              return;
+            }
+
+            const rps = currentTargetRps(elapsed);
+            tokenBucket += rps * 0.1;
+            const toSend = Math.floor(tokenBucket);
+            tokenBucket -= toSend;
+
+            for (let i = 0; i < toSend; i++) {
+              if (inFlight > 40) break;
+              const sz = minSize + Math.floor(Math.random() * (maxSize - minSize + 1));
+              const payload = `[AUTO|${mode}|${activeSessionId}|${generatedCount + 1}] ` + randomText(sz);
+              generatedCount += 1;
+              inFlight += 1;
+              fetch('/api/send', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({text: payload})
+              }).then(() => {
+                successCount += 1;
+              }).catch(() => {
+                failedCount += 1;
+              }).finally(() => {
+                inFlight -= 1;
+              });
+            }
+            updateLoadStatus(`Target: ${rps.toFixed(1)} rps | Session: ${activeSessionId}`);
+          }, 100);
+          updateLoadStatus(`Load test started | Session: ${activeSessionId}`);
+        }
+
+        function stopLoad(reason) {
+          if (loadTimer) {
+            clearInterval(loadTimer);
+            loadTimer = null;
+          }
+          setBusy('start-load-btn', false);
+          setBusy('stop-load-btn', true);
+          updateLoadStatus(reason || 'Stopped');
+          activeSessionId = '--';
+          setTimeout(reloadData, 700);
+        }
+
+        function reloadData() {
+          fetch('/api/history').then(r => r.json()).then(data => {
+            const m = data.metrics || {};
+            document.getElementById('cni').innerText = m.active_cni || '--';
+            document.getElementById('lat').innerText = (m.avg_latency_ms || 0) + ' ms';
+            document.getElementById('p95').innerText = (m.p95_latency_ms || 0) + ' ms';
+            document.getElementById('tps').innerText = (m.throughput_rps || 0) + ' req/s';
+            document.getElementById('rate').innerText = (m.data_rate_mbps || 0) + ' MB/s';
+            document.getElementById('cpu').innerText = (m.cpu_load_1m || 0) + ' load';
+            document.getElementById('grade').innerText = m.health_grade || '--';
+
+            const box = document.getElementById('chat-box');
+            box.innerHTML = '';
+            (data.messages || []).slice(0, 100).forEach(mg => {
+              if ((mg.text || '').startsWith('[AUTO|')) return;
+              const text = mg.type === 'file'
+                ? `<a class="msg-text" style="color:#7aa2f7" href="/api/download?id=${mg.file_id}" target="_blank" title="${esc(mg.text)}">${esc(mg.text)}</a> (${esc(mg.file_size_human || '')})`
+                : `<span class="msg-text" title="${esc(mg.text)}">${esc(mg.text)}</span>`;
+              box.innerHTML += `<div class="msg"><div class="meta">${new Date(mg.timestamp * 1000).toLocaleTimeString()} | ${esc(mg.sender)} | ${esc(mg.active_cni || '')}</div><div>${text}</div><div class="mtr">Hop Latency: ${mg.cni_latency_ms || 0} ms</div></div>`;
+            });
+
+            const media = document.getElementById('media-grid');
+            media.innerHTML = '';
+            (data.files || []).slice(0, 8).forEach(f => {
+              const preview = f.kind === 'image'
+                ? `<img src="/api/media?id=${f.id}" alt="${esc(f.original_name)}"/>`
+                : (f.kind === 'video' ? `<div class="hint">Video file (${esc(f.size_human || '')})</div>` : `<div class="hint">No preview</div>`);
+
+              media.innerHTML += `<div class="media-item">${preview}<div class="media-meta"><b>${esc(f.original_name)}</b><br>${esc(f.sender)} | ${esc(f.size_human || '')}</div><div class="media-actions"><a href="/api/media?id=${f.id}" target="_blank">Open</a><a href="/api/download?id=${f.id}" target="_blank">Download</a></div></div>`;
+            });
+          }).catch(() => {});
+        }
+
+        function sendMessage() {
+          const input = document.getElementById('txt');
+          if (!input.value.trim()) return;
+          setBusy('send-btn', true);
+          fetch('/api/send', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({text: input.value})
+          }).then(() => {
+            input.value = '';
+            setBusy('send-btn', false);
+            setTimeout(reloadData, 250);
+          }).catch(() => setBusy('send-btn', false));
+        }
+
+        function uploadFile() {
+          const fileInput = document.getElementById('file');
+          if (!fileInput.files.length) return;
+          const file = fileInput.files[0];
+          setBusy('upload-btn', true);
+
+          fetch('/api/upload', {
+            method: 'POST',
+            headers: {
+              'X-Filename': encodeURIComponent(file.name),
+              'X-Content-Type': file.type || 'application/octet-stream'
+            },
+            body: file
+          }).then(() => {
+            fileInput.value = '';
+            setBusy('upload-btn', false);
+            setTimeout(reloadData, 500);
+          }).catch(() => setBusy('upload-btn', false));
+        }
+
+        window.onload = () => {
+          updateModeUI();
+          setBusy('stop-load-btn', true);
+          updateLoadStatus('Ready');
+          reloadData();
+          setInterval(reloadData, 3000);
+        };
+      </script>
+    </head>
+    <body>
+      <div class="container">
+        <div class="hero">
+          <h1>Worker-1 CNI Experiment Console</h1>
+          <p>Interactive control plane for messaging, media transfer, and benchmark traffic generation.</p>
+          <span class="badge">Running on node: """ + os.environ.get("NODE_NAME", "worker-1") + """</span>
+        </div>
+
+        <div class="layout">
+          <div class="card">
+            <h3>Live Payload Timeline</h3>
+            <div class="chat-box" id="chat-box"></div>
+            <div class="row">
+              <input type="text" id="txt" placeholder="Type payload message" onkeydown="if(event.key==='Enter') sendMessage()" autocomplete="off" />
+              <button id="send-btn" onclick="sendMessage()">Send Message</button>
+            </div>
+            <div class="row">
+              <input type="file" id="file" accept="image/*,video/*" />
+              <button id="upload-btn" class="btn-alt" onclick="uploadFile()">Upload Media</button>
+            </div>
+            <div class="hint">Use larger media files to stress test CNI throughput and storage path.</div>
+          </div>
+
+          <div class="card">
+            <h3>Real-Time CNI Metrics</h3>
+            <div class="stat-grid">
+              <div class="stat"><div class="k">Active CNI</div><div class="v" id="cni">--</div></div>
+              <div class="stat"><div class="k">Avg Latency</div><div class="v" id="lat">--</div></div>
+              <div class="stat"><div class="k">P95 Latency</div><div class="v" id="p95">--</div></div>
+              <div class="stat"><div class="k">Throughput</div><div class="v" id="tps">--</div></div>
+              <div class="stat"><div class="k">Data Rate</div><div class="v" id="rate">--</div></div>
+              <div class="stat"><div class="k">CPU Load (1m)</div><div class="v" id="cpu">--</div></div>
+            </div>
+            <div class="hint">Performance Grade: <b id="grade">--</b></div>
+
+            <h3 style="margin-top:12px;">Traffic Generator</h3>
+            <div class="control-grid">
+              <div>
+                <label class="hint">Mode</label>
+                <select id="mode" onchange="updateModeUI()">
+                  <option value="constant">Constant Rate</option>
+                  <option value="fluctuate">Fluctuating Rate</option>
+                </select>
+              </div>
+              <div id="const-wrap">
+                <label class="hint">Constant RPS</label>
+                <input type="number" id="const-rps" min="0.1" step="0.1" value="12" />
+              </div>
+              <div id="fluct-wrap" class="full" style="display:none; grid-template-columns:1fr 1fr; gap:8px;">
+                <div>
+                  <label class="hint">Min RPS</label>
+                  <input type="number" id="min-rps" min="0.1" step="0.1" value="2" />
+                </div>
+                <div>
+                  <label class="hint">Max RPS</label>
+                  <input type="number" id="max-rps" min="0.1" step="0.1" value="15" />
+                </div>
+              </div>
+              <div>
+                <label class="hint">Duration (seconds)</label>
+                <input type="number" id="duration" min="5" step="1" value="30" />
+              </div>
+              <div>
+                <label class="hint">Payload Size Range (bytes)</label>
+                <div class="row" style="margin-top:0;">
+                  <input type="number" id="min-size" min="16" step="1" value="1024" />
+                  <input type="number" id="max-size" min="16" step="1" value="4096" />
+                </div>
+              </div>
+              <div class="full row">
+                <button onclick="applyPreset('latency')" class="preset" type="button">Latency Preset</button>
+                <button onclick="applyPreset('throughput')" class="preset" type="button">Throughput Preset</button>
+                <button onclick="applyPreset('realistic')" class="preset" type="button">Realistic Preset</button>
+              </div>
+              <div class="full row">
+                <button id="start-load-btn" onclick="startLoad()">Start Generator</button>
+                <button id="stop-load-btn" class="btn-stop" onclick="stopLoad('Stopped by operator')">Stop Generator</button>
+              </div>
+            </div>
+            <div id="load-status" class="status-line">Load Status: IDLE</div>
+            <div class="hint">Constant mode sends at fixed RPS; Fluctuating mode simulates bursty real-user traffic using sinusoidal variation.</div>
+          </div>
+
+          <div class="card">
+            <h3>Backend Stored Media</h3>
+            <div class="media-grid" id="media-grid"></div>
+            <div class="hint">Open or download files directly from the backend ledger for demonstration.</div>
+          </div>
+        </div>
+      </div>
+    </body>
+    </html>
+    """
+
+    class Handler(BaseHTTPRequestHandler):
+      def _send_json(self, payload, status=200):
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+      def do_GET(self):
+        if self.path == "/health":
+          self._send_json({"status": "healthy", "service": "service-a"})
+          return
+
+        if self.path == "/api/history":
+          try:
+            with urllib.request.urlopen(f"{SERVICE_B}/history", timeout=20) as r:
+              data = r.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+          except Exception as e:
+            self._send_json({"error": str(e)}, 502)
+          return
+
+        if self.path.startswith("/api/download") or self.path.startswith("/api/media"):
+          try:
+            query = urllib.parse.urlparse(self.path).query
+            file_id = urllib.parse.parse_qs(query).get("id", [""])[0]
+            if not file_id:
+              self._send_json({"error": "missing id"}, 400)
+              return
+            target = f"{SERVICE_B}/download?id={file_id}" if self.path.startswith("/api/download") else f"{SERVICE_B}/media?id={file_id}"
+            with urllib.request.urlopen(target, timeout=900) as r:
+              content_type = r.headers.get("Content-Type", "application/octet-stream")
+              disposition = r.headers.get("Content-Disposition")
+              content_length = r.headers.get("Content-Length")
+              self.send_response(200)
+              self.send_header("Content-Type", content_type)
+              if disposition:
+                self.send_header("Content-Disposition", disposition)
+              if content_length:
+                self.send_header("Content-Length", content_length)
+              self.end_headers()
+              while True:
+                chunk = r.read(1024 * 1024)
+                if not chunk:
+                  break
+                self.wfile.write(chunk)
+          except Exception as e:
+            self._send_json({"error": str(e)}, 502)
+          return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.end_headers()
+        self.wfile.write(HTML_PAGE.encode())
+
+      def do_POST(self):
+        if self.path == "/api/send":
+          content_length = int(self.headers.get("Content-Length", "0"))
+          post_data = self.rfile.read(content_length)
+          try:
+            payload = json.loads(post_data or b"{}")
+          except:
+            payload = {}
+
+          b_payload = {
+            "text": payload.get("text", ""),
+            "node": os.environ.get("NODE_NAME", "worker-1")
+          }
+
+          try:
+            req = urllib.request.Request(
+              f"{SERVICE_B}/process",
+              data=json.dumps(b_payload).encode(),
+              headers={"Content-Type": "application/json"}
+            )
+            with urllib.request.urlopen(req, timeout=20) as r:
+              response = r.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+          except Exception as e:
+            self._send_json({"error": str(e)}, 502)
+          return
+
+        if self.path == "/api/upload":
+          content_length = int(self.headers.get("Content-Length", "0"))
+          body = self.rfile.read(content_length)
+          filename = self.headers.get("X-Filename", "upload.bin")
+          content_type = self.headers.get("X-Content-Type", "application/octet-stream")
+
+          try:
+            req = urllib.request.Request(
+              f"{SERVICE_B}/upload",
+              data=body,
+              headers={
+                "Content-Type": "application/octet-stream",
+                "X-Filename": filename,
+                "X-Content-Type": content_type,
+                "X-Sender-Node": os.environ.get("NODE_NAME", "worker-1")
+              }
+            )
+            with urllib.request.urlopen(req, timeout=1800) as r:
+              response = r.read()
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+          except Exception as e:
+            self._send_json({"error": str(e)}, 502)
+          return
+
+        self._send_json({"error": "unsupported route"}, 404)
+
+      def log_message(self, fmt, *args):
+        pass
+
+    HTTPServer(("0.0.0.0", 5000), Handler).serve_forever()
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: service-a
+  namespace: cni-benchmark
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: service-a
+  template:
+    metadata:
+      labels:
+        app: service-a
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: worker-1
+      containers:
+      - name: service-a
+        image: python:3.11-slim
+        command: ["python", "/app/app.py"]
+        ports:
+        - containerPort: 5000
+        env:
+        - name: SERVICE_B_URL
+          value: "http://service-b.cni-benchmark.svc.cluster.local:5001"
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        volumeMounts:
+        - name: code
+          mountPath: /app
+      volumes:
+      - name: code
+        configMap:
+          name: service-a-code
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: service-a
+  namespace: cni-benchmark
+spec:
+  type: NodePort
+  selector:
+    app: service-a
+  ports:
+  - port: 5000
+    targetPort: 5000
+    nodePort: 30080

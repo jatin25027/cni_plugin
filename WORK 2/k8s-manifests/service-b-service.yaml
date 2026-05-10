@@ -1,0 +1,20 @@
+# =============================================================================
+# Service B — ClusterIP Service (Internal only)
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: service-b
+  namespace: cni-benchmark
+  labels:
+    app: service-b
+    tier: api
+spec:
+  type: ClusterIP
+  selector:
+    app: service-b
+  ports:
+  - port: 5001
+    targetPort: 5001
+    protocol: TCP
+    name: http
